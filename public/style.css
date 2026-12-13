@@ -130,3 +130,18 @@ body.board-mode { background: #111216; color: #fff; }
 .log div:first-child { border-top: none; }
 details summary { cursor: pointer; font-weight: 600; }
 input[type="range"] { width: 100%; accent-color: var(--red); }
+
+/* ---------- Demo controls ---------- */
+.lvl-grid { display: grid; grid-template-columns: 1fr; gap: 12px; margin-top: 12px; }
+@media (min-width: 420px) { .lvl-grid { grid-template-columns: 1fr 1fr; } }
+.lvl-ctl { border: 1px solid var(--line); border-radius: 16px; padding: 14px; }
+.lvl-ctl input { padding: 9px 10px; font-size: 15px; }
+.stepper { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; margin-top: 10px; }
+.stepper button { border: 1px solid #cfd2d8; background: #fff; border-radius: 10px; padding: 10px 0; font-size: 16px; font-weight: 600; }
+.stepper button:active { background: var(--ink); color: #fff; }
+
+/* Numbers flash when they change, so live updates are easy to notice */
+@keyframes bumpUp { 0% { color: var(--blue); transform: scale(1.08); } 100% { transform: scale(1); } }
+@keyframes bumpDown { 0% { color: var(--red); transform: scale(1.08); } 100% { transform: scale(1); } }
+.bump-up { animation: bumpUp 0.9s ease-out; display: inline-block; }
+.bump-down { animation: bumpDown 0.9s ease-out; display: inline-block; }
