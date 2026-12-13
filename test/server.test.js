@@ -55,18 +55,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     check("history recorded for the chart", () => assert.ok(st().history.length >= 7));
     check("filling trend detected", () => assert.ok(st().fillRatePerMin > 0));
 
-    phone.sendJ({ type: "hold", userId: "u1", userName: "Amaro", level: 0, minutes: 15 });
-    const r1 = await phone.next((m) => m.type === "hold_result");
-    await sleep(50);
-    check("hold accepted and space shown as taken (131 open)", () => { assert.ok(r1.ok); assert.strictEqual(st().open, 131); });
-
-    phone.sendJ({ type: "hold", userId: "u1", userName: "Amaro", level: 0, minutes: 15 });
-    const r2 = await phone.next((m) => m.type === "hold_result");
-    check("second hold for same person refused", () => assert.ok(!r2.ok));
-
-    cam.sendJ({ type: "count", id: "c", cameraId: "c1", location: "entrance", dir: "in" });
-    await sleep(100);
-    check("next car entering uses the hold (still 131 open, 0 holds)", () => { assert.strictEqual(st().holds.length, 0); assert.strictEqual(st().open, 131); });
+    check("no reservation feature left in the state", () => assert.strictEqual(st().holds, undefined));
 
     check("levels not tracked without ramp cameras", () => assert.strictEqual(st().levelsTracked, false));
     for (const r of ["r12", "r23", "r34"]) phone.sendJ({ type: "admin", action: "simulate", location: r, dir: "in" });
@@ -75,13 +64,55 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     check("level totals add up to garage total", () =>
       assert.strictEqual(st().levels.reduce((a, l) => a + l.occupied, 0), st().occupied));
 
-    phone.sendJ({ type: "admin", action: "setOccupied", value: 430 });
+    // ----- Demo controls -----
+    phone.sendJ({ type: "admin", action: "preset", name: "rush" });
     await sleep(100);
-    check("count never goes above capacity", () => {
-      for (let i = 0; i < 20; i++) cam.sendJ({ type: "count", id: "x" + i, cameraId: "c1", location: "entrance", dir: "in" });
+    check("'10 am rush' scene → 88 open, levels 2/11/27/48 like the mockup", () => {
+      assert.strictEqual(st().open, 88);
+      assert.deepStrictEqual(st().levels.map((l) => l.open), [2, 11, 27, 48]);
     });
-    await sleep(150);
-    check("…open stays at 0, not negative", () => assert.strictEqual(st().open, 0));
+
+    phone.sendJ({ type: "admin", action: "levelDelta", level: 3, delta: -5 }); // +5 open on Level 3
+    await sleep(100);
+    check("+5 open on Level 3 → 32 open there, total follows (93)", () => {
+      assert.strictEqual(st().levels[2].open, 32);
+      assert.strictEqual(st().open, 93);
+    });
+
+    phone.sendJ({ type: "admin", action: "setLevel", level: 1, open: 0 });
+    phone.sendJ({ type: "admin", action: "levelDelta", level: 1, delta: 10 }); // try to overfill
+    await sleep(100);
+    check("set Level 1 to 0 open; can't overfill past capacity", () => assert.strictEqual(st().levels[0].open, 0));
+
+    phone.sendJ({ type: "admin", action: "setLevel", level: 4, open: 500 });
+    await sleep(100);
+    check("setting more open than capacity is capped at 109", () => assert.strictEqual(st().levels[3].open, 109));
+
+    check("total always equals the sum of the levels", () =>
+      assert.strictEqual(st().levels.reduce((a, l) => a + l.occupied, 0), st().occupied));
+
+    const before = st().occupied;
+    cam.sendJ({ type: "count", id: "d1", cameraId: "c1", location: "entrance", dir: "in" });
+    await sleep(100);
+    check("with demo levels on, a camera car still adds 1 and lands on a level", () => {
+      assert.strictEqual(st().occupied, before + 1);
+      assert.strictEqual(st().levels.reduce((a, l) => a + l.occupied, 0), st().occupied);
+    });
+
+    phone.sendJ({ type: "admin", action: "preset", name: "almostFull" });
+    phone.sendJ({ type: "admin", action: "auto", mode: "rush", speed: "fast" });
+    await sleep(2600);
+    check("automatic rush-hour traffic fills the garage and stops by itself at full", () => {
+      assert.ok(st().open < 18);
+      assert.strictEqual(st().levels.reduce((a, l) => a + l.occupied, 0), st().occupied);
+    });
+    phone.sendJ({ type: "admin", action: "auto", mode: "off" });
+    await sleep(100);
+    check("automatic traffic can be stopped", () => assert.strictEqual(st().auto.mode, "off"));
+
+    phone.sendJ({ type: "admin", action: "reset" });
+    await sleep(100);
+    check("reset → empty garage, demo levels off", () => { assert.strictEqual(st().open, 436); assert.strictEqual(st().manualLevels, false); });
 
     const res = await fetch(`http://127.0.0.1:${port}/`);
     check("serves the app page", () => assert.strictEqual(res.status, 200));

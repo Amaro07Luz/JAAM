@@ -8,8 +8,8 @@ No sensors, no app store, nothing to buy.
  Camera phone (/camera)            Your laptop (server.js)              Student phones (/)
  ┌───────────────────┐  "car IN"   ┌──────────────────────┐   live     ┌──────────────────┐
  │ films the lane    │ ──────────► │ keeps the count:     │ ─────────► │ 88 open of 436   │
- │ detects crossings │  WebSocket  │ open = 436 − cars    │  WebSocket │ holds, alerts,   │
- └───────────────────┘             │        − holds       │            │ chart, board     │
+ │ detects crossings │  WebSocket  │ open = 436 − cars    │  WebSocket │ levels, alerts,  │
+ └───────────────────┘             │                      │            │ chart, board     │
                                    └──────────────────────┘            └──────────────────┘
 ```
 
@@ -35,7 +35,7 @@ car, truck, bus or motorcycle in the boxes. This filters out people walking thro
 phones, so try without it first.
 
 ### 2. Keeping the count (`server.js`)
-- `open spaces = 436 − cars inside − active holds`
+- `open spaces = 436 − cars inside` (and each level: `109 − cars on that level`)
 - Entrance camera: **IN** adds 1 car, **OUT** removes 1.
 - The count can never go below 0 or above 436.
 - Everything is saved to `data.json`, so restarting the laptop doesn't lose the count.
@@ -47,14 +47,32 @@ phones, so try without it first.
 | Welcome / login | Works. You type a name instead of a real Stevens SSO + Duo login. |
 | Parking (garage card, trend, by level) | Live from the camera. Levels say "Not counted yet" until ramps have cameras (see below). |
 | Level detail + "Open spaces today" chart | Real chart from today's counts, plus a dashed 30-minute trend. |
-| Hold a space (10/15/20 min) | Works. The space shows as taken for everyone, the next car to enter uses the hold, and the space is released if no car comes in time. 3 no-shows pause holds. |
+| Level detail | If a level is almost full, it suggests the level with the most space ("Try Level 4 — 43 open"). |
+| Reserve / hold a space | **Removed** in the final prototype to keep the app simple. |
 | "Alert me below 20 open" | In-app alert + vibration (and a phone notification if you allow it in Account). |
 | Display board (dark) | `#/board`. Open it on a laptop or TV. |
 | EV chargers / low-emission spots, "Where on this level" zones | Left out on purpose: they need sensors on specific spaces (phase 2). |
 
 **Per-level counts:** set up a camera on each ramp (choose "Ramp Level 1 ↔ 2", etc. on the camera page;
 IN = driving up). Once all 3 ramps have reported, the levels turn on. For the demo you can fake ramp
-traffic with the buttons on the Admin page.
+traffic with **Demo controls** (below).
+
+### 4. Demo controls (`#/admin`)
+For presentations and the demo video. Open **Account → Demo controls** (or go to `/#/admin`).
+Every change shows up instantly on all phones and on the display board.
+
+- **Scenes:** one tap sets the whole garage: *Empty*, *8 am filling up*, *10 am rush* (88 open, like the mockup) and *Almost full*.
+  A scene also draws a smooth "this morning" line in the chart so it isn't empty. That line is demo data.
+- **Each level:** −5 / −1 / +1 / +5 open spaces, or type an exact number and tap **Set**.
+- **Automatic traffic:** *Rush hour* (filling), *Normal* (in & out) or *Evening* (emptying), at slow, normal or fast speed.
+  Rush hour stops by itself when the garage is full.
+- **Whole garage:** set the total number of cars inside, or press car enters / leaves.
+- **Use real cameras only:** turns the demo levels off again.
+
+Numbers flash blue when spaces open up and red when they fill, so live changes are easy to see.
+
+Note: on Render's free plan the server sleeps after about 15 idle minutes and starts back at 0 cars.
+Just pick a scene again before you demo.
 
 ---
 
@@ -95,14 +113,13 @@ The laptop must stay on, with `npm start` and `cloudflared` both running. The li
 npm test
 ```
 This runs 7 detector tests (fake cars moving across fake frames, including a car that reverses out
-and a slow lighting change) and 17 server tests (counting, holds, limits, live updates).
+and a slow lighting change) and server tests (counting, demo controls, automatic traffic, limits, live updates).
 
 ### Test 1: no camera, just the app (5 minutes)
 1. Open the app in two browser tabs (or on two phones).
-2. In one, go to Account → **Admin & calibration** and press **Car enters** a few times.
-3. ✅ The other tab's number drops right away, and the chart moves.
-4. Hold a space → the count drops by 1. Press **Car enters** → the hold is used ("My hold" empties).
-5. Make a 10-minute hold and wait → it expires and the space comes back.
+2. In one, go to Account → **Demo controls**, pick the **10 am rush** scene, then tap **−5** on Level 2.
+3. ✅ The other tab's numbers change right away and flash.
+4. Turn on **Automatic traffic → Rush hour**. ✅ The numbers keep moving and the trend says "Filling fast".
 
 ### Test 2: camera on your desk (10 minutes)
 1. Open `/camera` on the laptop, then press **Start camera** with nothing in front of it for 2 s.
@@ -121,7 +138,7 @@ and a slow lighting change) and 17 server tests (counting, holds, limits, live u
 
 ### Test 4: live at the garage (the demo)
 1. Calibrate first: count the cars already parked (or start early when it's nearly empty), then enter
-   that number in **Admin → Calibrate**.
+   that number in **Demo controls → Whole garage**.
 2. Mount the camera phone so cars cross the frame **sideways** (side-on works best; avoid pointing it
    straight into headlights). Plug it into a power bank. The page keeps the screen on.
 3. Leave it running for the morning rush and record by hand for 20 minutes as a check.
@@ -137,15 +154,13 @@ and a slow lighting change) and 17 server tests (counting, holds, limits, live u
 ---
 
 ## Known limitations (good to say in the presentation)
-- The count slowly **drifts** if a car is missed. Real systems recalibrate every night, and you can use Admin.
-- A hold reserves a **number**, not a specific spot, and any car entering uses the oldest hold.
-  Real enforcement would need license-plate recognition or a QR check-in.
+- The count slowly **drifts** if a car is missed. Real systems recalibrate every night, and you can use Demo controls.
 - The login is a name only. Real Stevens SSO would be phase 2.
 - Data lives on your laptop. Hosting it (e.g. on Render or a Stevens server) is the next step.
 
 ## Files
 ```
-server.js            server: count, holds, history, live updates
+server.js            server: count, levels, demo controls, history, live updates
 public/detector.js   two-box car detector (also used by the tests)
 public/camera.html   camera counter page   (+ camera.js)
 public/index.html    Stevens Parking app   (+ app.js, style.css)

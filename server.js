@@ -1,7 +1,8 @@
 // Stevens Parking prototype server
 // - Serves the web pages in /public
-// - Keeps the garage state (how many cars are inside, holds, history)
+// - Keeps the garage state (how many cars are on each level, history)
 // - Receives "car passed" events from camera phones over WebSocket
+// - Has demo controls so the team can set and change each level by hand
 // - Pushes the updated state to every open app screen instantly
 
 const http = require("http");
@@ -15,9 +16,8 @@ const PUBLIC_DIR = path.join(__dirname, "public");
 
 // ---------- Garage setup (from the mockup: 436 spaces, 4 levels) ----------
 const GARAGE_NAME = "Babbio Center Garage";
-const LEVEL_CAPACITY = [109, 109, 109, 109]; // must add up to 436
+const LEVEL_CAPACITY = [109, 109, 109, 109]; // adds up to 436
 const LOW_ALERT = 20; // "Alert me if the garage drops below 20 open"
-const MAX_NO_SHOWS = 3; // "Repeated no-shows pause holds"
 const CAMERA_TIMEOUT_MS = 15000; // camera counts as offline after 15 s of silence
 
 // Where a counting camera can stand
@@ -28,16 +28,23 @@ const LOCATIONS = {
   r34: { label: "Ramp Level 3 ↔ 4", lower: 2, upper: 3 },
 };
 
+// Ready-made scenes for demos (cars parked on levels 1–4)
+const PRESETS = {
+  empty: { label: "Empty (early morning)", occ: [0, 0, 0, 0] },
+  morning: { label: "8 am — filling up", occ: [62, 38, 17, 6] },
+  rush: { label: "10 am rush", occ: [107, 98, 82, 61] }, // 88 open, like the mockup
+  almostFull: { label: "Almost full", occ: [109, 108, 104, 97] },
+};
+
 function freshState() {
   return {
     occupied: 0, // cars inside the whole garage
     levelOcc: LEVEL_CAPACITY.map(() => 0), // cars on each level
-    rampsSeen: {}, // which ramps have ever had a camera (needed for per-level counts)
-    holds: [], // { id, userId, userName, level, createdAt, expiresAt }
-    noShows: {}, // userId -> count
+    rampsSeen: {}, // which ramps have had a camera (needed for real per-level counts)
+    manualLevels: false, // true once the team sets levels by hand (demo controls)
     history: [], // { t, open, levelOpen: [..] }
     events: [], // last events, newest first
-    carLog: [], // { t, d: +1/-1 } entrance movements, for the fill rate
+    carLog: [], // { t, d: +1/-1 } car movements, for the fill-rate trend
   };
 }
 
@@ -52,42 +59,23 @@ try {
 }
 
 const cameras = {}; // cameraId -> { name, location, lastSeen, inCount, outCount }
+let auto = { mode: "off", speed: "normal", timer: null }; // automatic demo traffic
 
 let saveTimer = null;
 function save() {
   clearTimeout(saveTimer);
-  saveTimer = setTimeout(() => {
-    fs.writeFile(DATA_FILE, JSON.stringify(state), () => {});
-  }, 500);
+  saveTimer = setTimeout(() => fs.writeFile(DATA_FILE, JSON.stringify(state), () => {}), 500);
 }
 
 const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
 const capacity = () => LEVEL_CAPACITY.reduce((a, b) => a + b, 0);
-
-function activeHolds() {
-  const now = Date.now();
-  return state.holds.filter((h) => h.expiresAt > now);
-}
-
-function openSpaces() {
-  return Math.max(0, capacity() - state.occupied - activeHolds().length);
-}
-
-function levelOpen(i) {
-  const held = activeHolds().filter((h) => h.level === i + 1).length;
-  return Math.max(0, LEVEL_CAPACITY[i] - state.levelOcc[i] - held);
-}
-
-function levelsTracked() {
-  return ["r12", "r23", "r34"].every((r) => state.rampsSeen[r]);
-}
+const openSpaces = () => Math.max(0, capacity() - state.occupied);
+const levelOpen = (i) => Math.max(0, LEVEL_CAPACITY[i] - state.levelOcc[i]);
+const levelsTracked = () => state.manualLevels || ["r12", "r23", "r34"].every((r) => state.rampsSeen[r]);
+const syncTotal = () => (state.occupied = state.levelOcc.reduce((a, b) => a + b, 0));
 
 function recordHistory() {
-  state.history.push({
-    t: Date.now(),
-    open: openSpaces(),
-    levelOpen: LEVEL_CAPACITY.map((_, i) => levelOpen(i)),
-  });
+  state.history.push({ t: Date.now(), open: openSpaces(), levelOpen: LEVEL_CAPACITY.map((_, i) => levelOpen(i)) });
   if (state.history.length > 3000) state.history = state.history.slice(-3000);
 }
 
@@ -96,60 +84,42 @@ function logEvent(text) {
   state.events = state.events.slice(0, 40);
 }
 
-// Net cars per minute over the last 15 minutes (positive = filling up).
-// Only real car movements at the entrance count, not manual calibrations.
+function logCar(d) {
+  state.carLog.push({ t: Date.now(), d });
+}
+
+// Net cars per minute over the last 15 minutes (positive = filling up)
 function fillRate() {
   const since = Date.now() - 15 * 60 * 1000;
-  state.carLog = (state.carLog || []).filter((c) => c.t >= since);
-  const net = state.carLog.reduce((a, c) => a + c.d, 0);
-  return net / 15;
+  state.carLog = state.carLog.filter((c) => c.t >= since);
+  if (!state.carLog.length) return 0;
+  // Average over the time we actually have data for (at least 3 min, at most 15)
+  const minutes = Math.min(15, Math.max(3, (Date.now() - state.carLog[0].t) / 60000));
+  return state.carLog.reduce((a, c) => a + c.d, 0) / minutes;
 }
 
-// ---------- Holds ----------
-function expireHolds() {
-  const now = Date.now();
-  let changed = false;
-  state.holds = state.holds.filter((h) => {
-    if (h.expiresAt <= now) {
-      state.noShows[h.userId] = (state.noShows[h.userId] || 0) + 1;
-      logEvent(`Hold for ${h.userName} expired (no car arrived) — space released`);
-      changed = true;
-      return false;
-    }
-    return true;
-  });
-  if (changed) {
-    recordHistory();
-    save();
+// ---------- Moving one car on a level ----------
+// Drivers start looking on the lowest level, so a new car usually parks on the lowest level with space.
+function parkOne(level) {
+  let i = level != null ? level : state.levelOcc.findIndex((o, k) => o < LEVEL_CAPACITY[k]);
+  if (i < 0 || state.levelOcc[i] >= LEVEL_CAPACITY[i]) return false;
+  state.levelOcc[i]++;
+  syncTotal();
+  logCar(1);
+  return i;
+}
+function leaveOne(level) {
+  let i = level;
+  if (i == null) {
+    const occupied = state.levelOcc.map((o, k) => (o > 0 ? k : -1)).filter((k) => k >= 0);
+    if (!occupied.length) return false;
+    i = occupied[Math.floor(Math.random() * occupied.length)];
   }
-  return changed;
-}
-
-function createHold({ userId, userName, level, minutes }) {
-  expireHolds();
-  if (!userId) return { ok: false, error: "Not signed in." };
-  if ((state.noShows[userId] || 0) >= MAX_NO_SHOWS)
-    return { ok: false, error: "Holds are paused for your account after repeated no-shows." };
-  if (state.holds.some((h) => h.userId === userId))
-    return { ok: false, error: "You already have a hold. One hold at a time." };
-  minutes = [10, 15, 20].includes(Number(minutes)) ? Number(minutes) : 15;
-  level = Number(level) || 0; // 0 = any level
-  if (level && levelsTracked() && levelOpen(level - 1) <= 0)
-    return { ok: false, error: `Level ${level} is full.` };
-  if (openSpaces() <= 0) return { ok: false, error: "The garage is full." };
-  const hold = {
-    id: Math.random().toString(36).slice(2, 10),
-    userId,
-    userName: userName || "Student",
-    level,
-    createdAt: Date.now(),
-    expiresAt: Date.now() + minutes * 60000,
-  };
-  state.holds.push(hold);
-  logEvent(`${hold.userName} is holding a space${level ? " on Level " + level : ""} for ${minutes} min`);
-  recordHistory();
-  save();
-  return { ok: true, hold };
+  if (state.levelOcc[i] <= 0) return false;
+  state.levelOcc[i]--;
+  syncTotal();
+  logCar(-1);
+  return i;
 }
 
 // ---------- Car events from cameras ----------
@@ -158,35 +128,77 @@ function createHold({ userId, userName, level, minutes }) {
 function handleCar(location, dir, cameraName) {
   const loc = LOCATIONS[location];
   if (!loc || !["in", "out"].includes(dir)) return;
-  const cap = capacity();
 
   if (location === "entrance") {
-    (state.carLog ||= []).push({ t: Date.now(), d: dir === "in" ? 1 : -1 });
-    if (dir === "in") {
-      state.occupied = clamp(state.occupied + 1, 0, cap);
-      state.levelOcc[0] = clamp(state.levelOcc[0] + 1, 0, LEVEL_CAPACITY[0]);
-      // A car arrived: if someone was holding a space, assume it's them and close the hold.
-      if (state.holds.length) {
-        state.holds.sort((a, b) => a.createdAt - b.createdAt);
-        const h = state.holds.shift();
-        state.noShows[h.userId] = 0;
-        logEvent(`Car entered — ${h.userName}'s hold used`);
-      } else logEvent(`Car entered (${cameraName})`);
-    } else {
-      state.occupied = clamp(state.occupied - 1, 0, cap);
-      state.levelOcc[0] = clamp(state.levelOcc[0] - 1, 0, LEVEL_CAPACITY[0]);
-      logEvent(`Car left (${cameraName})`);
-    }
+    // The car is put on a level (lowest with space) so the total always matches the levels.
+    // Without ramp cameras or demo levels the app only shows the total, so this split stays hidden.
+    const lv = dir === "in" ? parkOne() : leaveOne();
+    if (lv === false) return;
+    logEvent(`Car ${dir === "in" ? "entered" : "left"} (${cameraName})`);
   } else {
     state.rampsSeen[location] = true;
     const from = dir === "in" ? loc.lower : loc.upper;
     const to = dir === "in" ? loc.upper : loc.lower;
-    state.levelOcc[from] = clamp(state.levelOcc[from] - 1, 0, LEVEL_CAPACITY[from]);
-    state.levelOcc[to] = clamp(state.levelOcc[to] + 1, 0, LEVEL_CAPACITY[to]);
+    // Only move a car if one can actually leave "from" and fit on "to" (keeps totals consistent)
+    if (state.levelOcc[from] > 0 && state.levelOcc[to] < LEVEL_CAPACITY[to]) {
+      state.levelOcc[from]--;
+      state.levelOcc[to]++;
+    }
     logEvent(`Car went ${dir === "in" ? "up" : "down"} to Level ${to + 1} (${cameraName})`);
   }
   recordHistory();
   save();
+}
+
+// ---------- Automatic demo traffic ----------
+const AUTO_MS = { slow: 4000, normal: 2000, fast: 800 };
+function setAuto(mode, speed) {
+  clearInterval(auto.timer);
+  auto = { mode: ["rush", "leaving", "mixed"].includes(mode) ? mode : "off", speed: AUTO_MS[speed] ? speed : "normal", timer: null };
+  if (auto.mode === "off") return;
+  state.manualLevels = true;
+  if (state.occupied !== state.levelOcc.reduce((a, b) => a + b, 0)) syncTotal();
+  auto.timer = setInterval(autoStep, AUTO_MS[auto.speed]);
+}
+function autoStep() {
+  // rush: mostly arrivals · leaving: mostly departures · mixed: about even
+  const pArrive = auto.mode === "rush" ? 0.85 : auto.mode === "leaving" ? 0.15 : 0.5;
+  const arrive = Math.random() < pArrive;
+  let lv;
+  if (arrive) {
+    // 70%: lowest level with space; 30%: a random level with space
+    const withSpace = state.levelOcc.map((o, k) => (o < LEVEL_CAPACITY[k] ? k : -1)).filter((k) => k >= 0);
+    lv = Math.random() < 0.7 ? parkOne() : withSpace.length ? parkOne(withSpace[Math.floor(Math.random() * withSpace.length)]) : false;
+  } else lv = leaveOne();
+
+  if (lv !== false) logEvent(`Demo traffic: car ${arrive ? "parked on" : "left"} Level ${lv + 1}`);
+  // Stop by itself when the garage is full (rush) or empty (leaving)
+  if ((auto.mode === "rush" && openSpaces() === 0) || (auto.mode === "leaving" && state.occupied === 0)) {
+    logEvent(auto.mode === "rush" ? "Garage full — demo traffic stopped" : "Garage empty — demo traffic stopped");
+    setAuto("off");
+  }
+  recordHistory();
+  save();
+  broadcast();
+}
+
+// Demo scenes: draw a smooth "this morning" curve into today's chart that ends at the scene,
+// so the chart isn't empty when the demo starts. (Demo data only — real counts replace it.)
+function seedDemoHistory(targetOcc) {
+  const now = Date.now();
+  const steps = 30, stepMs = 5 * 60 * 1000; // the last 2.5 hours, every 5 minutes
+  const startOcc = targetOcc.map((o) => Math.round(o * 0.12));
+  const seeded = [];
+  for (let k = steps; k >= 1; k--) {
+    const x = 1 - k / steps;
+    const f = x * x * (3 - 2 * x); // slow start, busy middle, levels off
+    const occ = targetOcc.map((o, i) => Math.round(startOcc[i] + (o - startOcc[i]) * f));
+    const levelOpenArr = occ.map((o, i) => LEVEL_CAPACITY[i] - o);
+    seeded.push({ t: now - k * stepMs, open: levelOpenArr.reduce((a, b) => a + b, 0), levelOpen: levelOpenArr });
+  }
+  const dayStart = new Date();
+  dayStart.setHours(0, 0, 0, 0);
+  state.history = seeded.filter((h) => h.t >= dayStart.getTime());
 }
 
 function publicState() {
@@ -214,65 +226,87 @@ function publicState() {
     fillRatePerMin: rate,
     minutesToFull: rate > 0.05 ? Math.round(open / rate) : null,
     levelsTracked: levelsTracked(),
+    manualLevels: state.manualLevels,
     rampsSeen: state.rampsSeen,
-    levels: LEVEL_CAPACITY.map((cap, i) => ({
-      n: i + 1,
-      capacity: cap,
-      occupied: state.levelOcc[i],
-      open: levelOpen(i),
-    })),
-    holds: activeHolds(),
-    noShows: state.noShows,
-    maxNoShows: MAX_NO_SHOWS,
+    levels: LEVEL_CAPACITY.map((cap, i) => ({ n: i + 1, capacity: cap, occupied: state.levelOcc[i], open: levelOpen(i) })),
     cameras: cams,
+    auto: { mode: auto.mode, speed: auto.speed },
+    presets: Object.fromEntries(Object.entries(PRESETS).map(([k, v]) => [k, v.label])),
     events: state.events.slice(0, 15),
+    lastEventAt: state.events.length ? state.events[0].t : null,
     history: state.history.filter((h) => h.t >= dayStart.getTime()),
     locations: Object.fromEntries(Object.entries(LOCATIONS).map(([k, v]) => [k, v.label])),
     serverTime: now,
   };
 }
 
-// ---------- Admin actions (calibration + demo tools) ----------
+// ---------- Admin / demo controls ----------
 function handleAdmin(msg) {
   const cap = capacity();
   switch (msg.action) {
     case "setOccupied": {
-      // Calibrate: "right now there are N cars inside"
+      // Calibrate the whole garage: "right now there are N cars inside"
       const n = clamp(Math.round(Number(msg.value) || 0), 0, cap);
-      state.occupied = n;
-      if (!levelsTracked()) {
-        // Without ramp cameras we can't know levels; spread evenly so nothing looks broken
-        let left = n;
-        state.levelOcc = LEVEL_CAPACITY.map((c, i) => {
-          const share = i === LEVEL_CAPACITY.length - 1 ? left : Math.min(c, Math.round(n / LEVEL_CAPACITY.length));
-          left -= share;
-          return clamp(share, 0, c);
-        });
-      }
-      logEvent(`Count calibrated: ${n} cars inside`);
+      // Spread over the levels, filling from the bottom like real drivers do
+      let left = n;
+      state.levelOcc = LEVEL_CAPACITY.map((c) => {
+        const k = Math.min(c, left);
+        left -= k;
+        return k;
+      });
+      syncTotal();
+      logEvent(`Count set: ${n} cars inside`);
       break;
     }
     case "setLevel": {
       const i = Number(msg.level) - 1;
-      if (i < 0 || i >= LEVEL_CAPACITY.length) return;
-      state.levelOcc[i] = clamp(Math.round(Number(msg.value) || 0), 0, LEVEL_CAPACITY[i]);
-      state.occupied = state.levelOcc.reduce((a, b) => a + b, 0);
-      logEvent(`Level ${i + 1} calibrated: ${state.levelOcc[i]} cars`);
+      if (!(i >= 0 && i < LEVEL_CAPACITY.length)) return;
+      // value = open spaces on that level (what the app shows)
+      const open = clamp(Math.round(Number(msg.open)), 0, LEVEL_CAPACITY[i]);
+      if (Number.isNaN(open)) return;
+      state.manualLevels = true;
+      state.levelOcc[i] = LEVEL_CAPACITY[i] - open;
+      syncTotal();
+      logEvent(`Level ${i + 1} set to ${open} open`);
       break;
     }
-    case "simulate":
-      handleCar(msg.location || "entrance", msg.dir === "out" ? "out" : "in", "manual button");
-      return;
-    case "clearHolds":
-      state.holds = [];
-      state.noShows = {};
-      logEvent("All holds cleared");
+    case "levelDelta": {
+      // +n = n cars park on this level, −n = n cars leave it
+      const i = Number(msg.level) - 1;
+      const d = Math.round(Number(msg.delta) || 0);
+      if (!(i >= 0 && i < LEVEL_CAPACITY.length) || !d) return;
+      if (!state.manualLevels) { state.manualLevels = true; syncTotal(); }
+      let moved = 0;
+      for (let k = 0; k < Math.abs(d); k++) if ((d > 0 ? parkOne(i) : leaveOne(i)) !== false) moved++;
+      if (!moved) return;
+      logEvent(`${moved} car${moved > 1 ? "s" : ""} ${d > 0 ? "parked on" : "left"} Level ${i + 1}`);
       break;
-    case "resetRamps":
-      state.rampsSeen = {};
-      logEvent("Ramp cameras forgotten (levels back to 'not counted')");
+    }
+    case "preset": {
+      const p = PRESETS[msg.name];
+      if (!p) return;
+      state.manualLevels = true;
+      state.levelOcc = p.occ.slice();
+      syncTotal();
+      state.carLog = [];
+      seedDemoHistory(p.occ);
+      logEvent(`Scene: ${p.label}`);
+      break;
+    }
+    case "auto":
+      setAuto(msg.mode, msg.speed);
+      logEvent(auto.mode === "off" ? "Demo traffic off" : `Demo traffic: ${auto.mode} (${auto.speed})`);
+      break;
+    case "simulate":
+      handleCar(msg.location || "entrance", msg.dir === "out" ? "out" : "in", "test button");
+      return;
+    case "cameraMode":
+      // Back to "real" mode: levels only from ramp cameras
+      state.manualLevels = false;
+      logEvent("Demo levels off — levels need ramp cameras again");
       break;
     case "reset":
+      setAuto("off");
       state = freshState();
       logEvent("Everything reset");
       break;
@@ -357,25 +391,6 @@ wss.on("connection", (ws) => {
       return;
     }
 
-    if (msg.type === "hold") {
-      const result = createHold(msg);
-      ws.send(JSON.stringify({ type: "hold_result", ...result }));
-      broadcast();
-      return;
-    }
-
-    if (msg.type === "cancel_hold") {
-      const before = state.holds.length;
-      state.holds = state.holds.filter((h) => h.userId !== msg.userId);
-      if (state.holds.length !== before) {
-        logEvent("A hold was cancelled");
-        recordHistory();
-        save();
-      }
-      broadcast();
-      return;
-    }
-
     if (msg.type === "admin") {
       handleAdmin(msg);
       broadcast();
@@ -383,11 +398,8 @@ wss.on("connection", (ws) => {
   });
 });
 
-// Expire holds and refresh camera online/offline status every few seconds
-setInterval(() => {
-  expireHolds();
-  broadcast();
-}, 5000);
+// Refresh camera online/offline status every few seconds
+setInterval(broadcast, 5000);
 
 if (require.main === module) {
   server.listen(PORT, "0.0.0.0", () => {
@@ -395,10 +407,11 @@ if (require.main === module) {
     const ips = Object.values(nets).flat().filter((n) => n && n.family === "IPv4" && !n.internal).map((n) => n.address);
     console.log(`\nStevens Parking prototype running`);
     console.log(`  App (this computer):     http://localhost:${PORT}`);
+    console.log(`  Demo controls:           http://localhost:${PORT}/#/admin`);
     console.log(`  Camera (this computer):  http://localhost:${PORT}/camera`);
     ips.forEach((ip) => console.log(`  Same Wi-Fi:              http://${ip}:${PORT}   (camera needs HTTPS on phones, see README)`));
     console.log("");
   });
 }
 
-module.exports = { server, handleCar, createHold, publicState, handleAdmin, _state: () => state };
+module.exports = { server, handleCar, publicState, handleAdmin, setAuto, _state: () => state };
